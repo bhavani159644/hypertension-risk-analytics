@@ -9,6 +9,7 @@ Run from the repository root:  streamlit run app/app.py
 Student: Bhavani Sankar Chandu (st20373232) - CMP7005 PRAC1
 """
 
+import pandas as pd
 import plotly.express as px
 import streamlit as st
 
@@ -40,6 +41,13 @@ def show_disclaimer():
             icon="ℹ️")
 
 
+def lower_label(group_col):
+    """Factor label for use mid-sentence: 'Physical activity' -> 'physical activity',
+    but abbreviations such as 'BMI category (NHS)' keep their capitals."""
+    label = FACTORS.get(group_col, group_col)
+    return label if label[:2].isupper() else label[0].lower() + label[1:]
+
+
 def rate_bar_chart(data, group_col, title):
     """Bar chart of the % of patients with hypertension in each group, with the clinic average."""
     table = htn_rate_table(data, group_col)
@@ -60,7 +68,7 @@ def rate_bar_chart(data, group_col, title):
 
 def describe_pattern(table, group_col):
     """Plain-English summary of the highest and lowest groups (ignoring very small groups)."""
-    label = FACTORS[group_col].lower()
+    label = lower_label(group_col)
     reliable = table[table["Patients"] >= MIN_GROUP_SIZE]
     if len(reliable) < 2:
         return "There are not enough patients in this selection to compare groups reliably."
@@ -88,6 +96,36 @@ def describe_significance(data, group_col):
             "be relied on.")
 
 
+def describe_comparison(table, factor, compare):
+    """Plain-English summary for the 'compare within' view: does the same group stay highest
+    and lowest within each level of the second factor? (Groups under 30 patients are ignored.)"""
+    reliable = table[table["Patients"] >= MIN_GROUP_SIZE]
+    highest, lowest, levels = [], [], 0
+    for _, grp in reliable.groupby(compare, observed=True):
+        if len(grp) < 2:
+            continue
+        levels += 1
+        highest.append(grp.loc[grp["HTN_Rate"].idxmax(), factor])
+        lowest.append(grp.loc[grp["HTN_Rate"].idxmin(), factor])
+    if levels == 0:
+        return "There are not enough patients in this selection to compare groups reliably."
+    top = max(set(highest), key=highest.count)
+    bottom = max(set(lowest), key=lowest.count)
+    n_top, n_bottom = highest.count(top), lowest.count(bottom)
+    text = (f"Each line is a **{lower_label(factor)}** group. Within the {levels} levels of "
+            f"**{lower_label(compare)}** that have enough patients, **{top}** has the highest rate in "
+            f"**{n_top} of {levels}**, and **{bottom}** the lowest in **{n_bottom} of {levels}**. ")
+    if n_top == levels and n_bottom == levels:
+        text += (f"The pattern holds at every level, so it is **not explained by "
+                 f"{lower_label(compare)}**.")
+    elif n_top >= levels * 0.75:
+        text += f"The pattern **mostly holds**, so {lower_label(compare)} explains only part of it."
+    else:
+        text += (f"The pattern is **not consistent**, so {lower_label(compare)} may explain much of "
+                 "the original difference.")
+    return text
+
+
 def warn_small_groups(table, group_col):
     small = table[table["Patients"] < MIN_GROUP_SIZE]
     if not small.empty:
@@ -104,13 +142,36 @@ page = st.sidebar.radio("Go to",
                         ["Population overview", "Explore patterns", "Key findings",
                          "About & limitations"])
 
+# Filter choices are stored separately from the widgets, so they are remembered when the user
+# visits a page without filters and comes back.
+FILTER_DEFAULTS = {"age": (18, 90), "gender": ["Female", "Male"], "family": ["No", "Yes"]}
+for name, default in FILTER_DEFAULTS.items():
+    st.session_state.setdefault(f"filter_{name}", default)
+
+
+def remember_filter(name):
+    st.session_state[f"filter_{name}"] = st.session_state[f"widget_{name}"]
+
+
+def reset_filters():
+    for name, default in FILTER_DEFAULTS.items():
+        st.session_state[f"filter_{name}"] = default
+        st.session_state.pop(f"widget_{name}", None)
+
+
 if page in ("Population overview", "Explore patterns"):
     st.sidebar.markdown("---")
     st.sidebar.subheader("Filter patients")
-    age_range = st.sidebar.slider("Age range (years)", 18, 90, (18, 90))
-    genders = st.sidebar.multiselect("Gender", ["Female", "Male"], default=["Female", "Male"])
+    age_range = st.sidebar.slider("Age range (years)", 18, 90,
+                                  value=st.session_state["filter_age"], key="widget_age",
+                                  on_change=remember_filter, args=("age",))
+    genders = st.sidebar.multiselect("Gender", ["Female", "Male"],
+                                     default=st.session_state["filter_gender"], key="widget_gender",
+                                     on_change=remember_filter, args=("gender",))
     family = st.sidebar.multiselect("Family history of hypertension", ["No", "Yes"],
-                                    default=["No", "Yes"])
+                                    default=st.session_state["filter_family"], key="widget_family",
+                                    on_change=remember_filter, args=("family",))
+    st.sidebar.button("Reset filters", on_click=reset_filters, width="stretch")
     fdf = filter_data(df, age_range, genders, family)
     st.sidebar.metric("Patients selected", f"{len(fdf):,} of {len(df):,}")
 else:
@@ -204,6 +265,21 @@ elif page == "Explore patterns":
                 "hypertension**. Add a second factor to compare, for example activity *within* "
                 "age groups. Use the sidebar to focus on particular patients.")
 
+    with st.expander("How to read these charts"):
+        st.markdown(f"""
+- **Bars** show the **percentage of patients in each group who have hypertension**, not the number of
+  patients. Hover over a bar to see how many patients it is based on.
+- The **dashed line** is the clinic average ({OVERALL_RATE:.0f}%). Groups above it have more
+  hypertension than average.
+- **"Compare within"** draws one line per group across the levels of a second factor. If the lines keep
+  the same order everywhere, the pattern is not explained by that second factor (for example, age).
+- **"Unlikely to be due to chance"** means the difference is statistically significant (chi-square test).
+  The **strength** (weak, moderate, strong) tells you how big the difference is.
+- A **⚠️ warning** appears when a group has fewer than {MIN_GROUP_SIZE} patients: its percentage can change
+  a lot with just a few patients, so don't rely on it.
+- These are **group patterns**. They cannot tell you whether an individual patient has hypertension.
+""")
+
     col1, col2 = st.columns(2)
     factor = col1.selectbox("Factor", list(FACTORS), format_func=FACTORS.get,
                             index=list(FACTORS).index("Physical_Activity"))
@@ -212,7 +288,7 @@ elif page == "Explore patterns":
                              format_func=lambda f: "No comparison" if f == "None" else FACTORS[f])
 
     if compare == "None":
-        fig, table = rate_bar_chart(fdf, factor, f"Hypertension by {FACTORS[factor].lower()}")
+        fig, table = rate_bar_chart(fdf, factor, f"Hypertension by {lower_label(factor)}")
         st.plotly_chart(fig, width="stretch")
         st.markdown(describe_pattern(table, factor))
         significance = describe_significance(fdf, factor)
@@ -227,13 +303,10 @@ elif page == "Explore patterns":
                       hover_data={"Patients": True},
                       labels={compare: FACTORS[compare], factor: FACTORS[factor],
                               "HTN_Rate": "Patients with hypertension (%)"},
-                      title=f"Hypertension by {FACTORS[factor].lower()}, within each "
-                            f"{FACTORS[compare].lower()} group")
+                      title=f"Hypertension by {lower_label(factor)}, split by {lower_label(compare)}")
         fig.update_layout(yaxis_range=[0, 100], xaxis_type="category")
         st.plotly_chart(fig, width="stretch")
-        st.markdown(f"Each line is a **{FACTORS[factor].lower()}** group. If the lines keep the same "
-                    f"order across every **{FACTORS[compare].lower()}** group, the pattern is not "
-                    "simply explained by that second factor.")
+        st.markdown(describe_comparison(table, factor, compare))
         small = table[table["Patients"] < MIN_GROUP_SIZE]
         if not small.empty:
             st.warning(f"{len(small)} of the {len(table)} points are based on fewer than "
@@ -265,7 +338,8 @@ elif page == "Explore patterns":
 elif page == "Key findings":
     st.title("Key findings")
     show_disclaimer()
-    st.caption("These findings use all 5,000 patients, so they match the analysis notebook.")
+    st.caption("These findings use all 5,000 patients, so they match the analysis notebook. "
+               "All numbers below are calculated live from the data.")
 
     tabs = st.tabs(["Age & gender", "Salt & activity", "Risks add up",
                     "Family history", "Elevated BP", "Smoking & age"])
@@ -276,25 +350,34 @@ elif page == "Key findings":
         fig = px.line(table, x="Age_Group", y="HTN_Rate", color="Gender", markers=True,
                       text="HTN_Rate", color_discrete_map=GENDER_COLOURS,
                       labels={"Age_Group": "Age group", "HTN_Rate": "Patients with hypertension (%)"},
-                      title="Hypertension rises with age, and men are higher at every age")
+                      title="Hypertension by age group and gender")
         fig.update_traces(textposition="top center")
         fig.update_layout(yaxis_range=[0, 100])
         st.plotly_chart(fig, width="stretch")
-        st.markdown("""
-- **Age is the strongest factor:** 13.8% at 18–29 rising to 63.2% at 70+.
-- **Men are higher at every age**, but the gap narrows from 2.5× (18–29) to 1.2× (70+).
 
-**For practice:** younger men may not see themselves as at risk; women's rates catch up after 60.
+        by_age = htn_rate_table(df, "Age_Group").set_index("Age_Group")["HTN_Rate"]
+        gap = table.pivot(index="Age_Group", columns="Gender", values="HTN_Rate")
+        ratio = gap["Male"] / gap["Female"]
+        men_higher = int((gap["Male"] > gap["Female"]).sum())
+        st.markdown(f"""
+- **Age:** the rate rises from **{by_age.iloc[0]:.1f}%** ({by_age.index[0]}) to
+  **{by_age.iloc[-1]:.1f}%** ({by_age.index[-1]}).
+- **Gender:** men have a higher rate in **{men_higher} of {len(gap)}** age groups. The male-to-female
+  ratio falls from **{ratio.iloc[0]:.1f}×** ({gap.index[0]}) to **{ratio.iloc[-1]:.1f}×** ({gap.index[-1]}).
+
+**For practice:** younger men may not see themselves as at risk, while women's rates catch up in later life.
 """)
 
     with tabs[1]:
         adjust = st.toggle("Adjust for age",
                            help="Recalculates each group's rate as if it had the same age mix as the "
                                 "whole clinic, so differences are not caused by age.")
+        y = "Age_adjusted_rate" if adjust else "Crude_rate"
+        results = {}
         left, right = st.columns(2)
         for column, factor in ((left, "Salt_Intake"), (right, "Physical_Activity")):
             rates = age_adjusted_rates(df, factor)
-            y = "Age_adjusted_rate" if adjust else "Crude_rate"
+            results[factor] = rates.set_index(factor)
             fig = px.bar(rates, x=factor, y=y, text=y,
                          labels={factor: FACTORS[factor], y: "Patients with hypertension (%)"},
                          title=FACTORS[factor] + (" (age-adjusted)" if adjust else ""))
@@ -302,10 +385,21 @@ elif page == "Key findings":
                               marker_color=HTN_COLOURS["Yes"])
             fig.update_layout(yaxis_range=[0, 100])
             column.plotly_chart(fig, width="stretch")
-        st.markdown("""
-- **Salt** has the strongest lifestyle link (18.3% → 53.9%), and **age adjustment does not change it**.
-- **Sedentary** patients are older, so the activity gap shrinks after adjustment, but **about 80% of it
-  remains** (about 2.1 times higher than active patients).
+
+        salt, act = results["Salt_Intake"], results["Physical_Activity"]
+        salt_gap = salt.loc["Very High", y] - salt.loc["Low", y]
+        act_gap = act.loc["Sedentary", y] - act.loc["Active", y]
+        act_crude_gap = act.loc["Sedentary", "Crude_rate"] - act.loc["Active", "Crude_rate"]
+        act_adj_gap = act.loc["Sedentary", "Age_adjusted_rate"] - act.loc["Active", "Age_adjusted_rate"]
+        label = "age-adjusted" if adjust else "unadjusted"
+        st.markdown(f"""
+- **Salt ({label}):** {salt.loc['Low', y]:.1f}% (Low) → **{salt.loc['Very High', y]:.1f}%** (Very High),
+  a gap of {salt_gap:.1f} points.
+- **Activity ({label}):** **{act.loc['Sedentary', y]:.1f}%** (Sedentary) vs {act.loc['Active', y]:.1f}%
+  (Active), a gap of {act_gap:.1f} points, or
+  **{act.loc['Sedentary', y] / act.loc['Active', y]:.1f} times** higher.
+- Age adjustment keeps **{act_adj_gap / act_crude_gap * 100:.0f}%** of the activity gap, so most of it is
+  **not explained by age**. Toggle the switch to compare.
 
 **For practice:** salt reduction and increased activity are the most promising lifestyle messages.
 """)
@@ -313,6 +407,7 @@ elif page == "Key findings":
     with tabs[2]:
         heat = (df.pivot_table(index="Age_Group", columns="Lifestyle_Risk_Group", values="HTN_Flag",
                                aggfunc="mean", observed=True) * 100).round(1)
+        counts = pd.crosstab(df["Age_Group"], df["Lifestyle_Risk_Group"])
         heat.columns = [str(c) for c in heat.columns]
         heat.index = [str(i) for i in heat.index]
         fig = px.imshow(heat, text_auto=".0f", color_continuous_scale="Reds", aspect="auto",
@@ -322,47 +417,65 @@ elif page == "Key findings":
         fig.update_xaxes(type="category")
         fig.update_yaxes(type="category")
         st.plotly_chart(fig, width="stretch")
-        st.markdown("""
+
+        score = htn_rate_table(df, "Lifestyle_Risk_Group").set_index("Lifestyle_Risk_Group")["HTN_Rate"]
+        low_cell = heat.stack().idxmin()
+        high_reliable = heat.where(counts.to_numpy() >= MIN_GROUP_SIZE).stack()
+        high_cell = high_reliable.idxmax()
+        small_cells = int((counts < MIN_GROUP_SIZE).to_numpy().sum())
+        st.markdown(f"""
 Risk factors counted: high salt, sedentary, current smoker, heavy alcohol, high stress.
 
-- Each extra risk factor is linked to a higher rate: **16.9% (none) → 63.4% (4 or more)**.
-- Age and lifestyle combine: from **3%** (18–29, no risks) to **88%** (60–69, 3 risks).
-- Cells with 4+ risk factors at age 60+ contain only 9 patients each and are unreliable.
+- Each extra risk factor is linked to a higher rate: **{score.iloc[0]:.1f}%** (none) →
+  **{score.iloc[-1]:.1f}%** (4 or more).
+- Age and lifestyle combine: from **{heat.loc[low_cell]:.0f}%** (age {low_cell[0]}, {low_cell[1]} risks)
+  to **{high_reliable.loc[high_cell]:.0f}%** (age {high_cell[0]}, {high_cell[1]} risks), counting only
+  cells with at least {MIN_GROUP_SIZE} patients.
+- **{small_cells}** cells have fewer than {MIN_GROUP_SIZE} patients and should be read with caution.
 
 **For practice:** counting a patient's risk factors is a simple way to prioritise lifestyle support.
 """)
 
     with tabs[3]:
-        fig, _ = rate_bar_chart(df, "Family_History_HTN", "Hypertension by family history")
+        fig, fh = rate_bar_chart(df, "Family_History_HTN", "Hypertension by family history")
         st.plotly_chart(fig, width="stretch")
-        st.markdown("""
-- Patients with a family history: **44.3% vs 29.9%**, and the gap appears **in every age group**
-  (even 19.8% vs 10.9% at 18–29).
+        fh = fh.set_index("Family_History_HTN")["HTN_Rate"]
+        fh_age = (df.pivot_table(index="Age_Group", columns="Family_History_HTN", values="HTN_Flag",
+                                 aggfunc="mean", observed=True) * 100).round(1)
+        higher_in = int((fh_age["Yes"] > fh_age["No"]).sum())
+        st.markdown(f"""
+- With a family history: **{fh['Yes']:.1f}%** vs **{fh['No']:.1f}%** without.
+- The rate is higher with a family history in **{higher_in} of {len(fh_age)}** age groups, including
+  the youngest ({fh_age.index[0]}: {fh_age['Yes'].iloc[0]:.1f}% vs {fh_age['No'].iloc[0]:.1f}%).
 
 **For practice:** family history is quick to ask about and supports earlier, more regular BP checks.
 """)
 
     with tabs[4]:
         profile = df.groupby("BP_Category", observed=True).agg(
+            Patients=("HTN_Flag", "size"),
             two_plus=("Lifestyle_Risk_Score", lambda s: (s >= 2).mean() * 100)).round(1).reset_index()
         fig = px.bar(profile, x="BP_Category", y="two_plus", text="two_plus", color="BP_Category",
                      color_discrete_map=BP_COLOURS,
                      labels={"BP_Category": "", "two_plus": "Patients with 2+ lifestyle risks (%)"},
-                     title="Patients with Elevated BP already share the lifestyle of hypertensive patients")
+                     title="Share of patients with two or more lifestyle risk factors")
         fig.update_traces(texttemplate="%{text:.1f}%", textposition="outside")
         fig.update_layout(showlegend=False, yaxis_range=[0, 100])
         st.plotly_chart(fig, width="stretch")
-        st.markdown("""
-- **537 patients have Elevated BP**: not yet hypertensive, but **54%** have two or more lifestyle risks,
-  similar to Stage 1 patients (56%) and well above patients with normal BP (35.5%).
+        p = profile.set_index("BP_Category")
+        st.markdown(f"""
+- **{int(p.loc['Elevated', 'Patients'])} patients have Elevated BP**: not yet hypertensive, but
+  **{p.loc['Elevated', 'two_plus']:.1f}%** have two or more lifestyle risks, close to Stage 1 patients
+  ({p.loc['Stage 1 Hypertension', 'two_plus']:.1f}%) and well above patients with normal BP
+  ({p.loc['Normal', 'two_plus']:.1f}%).
 
-**For practice:** this is the clearest **prevention** group. Note that this is a snapshot, so it cannot
-show whether these patients go on to develop hypertension.
+**For practice:** this is the clearest **prevention** group. This is a snapshot, so it cannot show
+whether these patients go on to develop hypertension.
 """)
 
     with tabs[5]:
-        rates = age_adjusted_rates(df, "Smoking_Status").melt(
-            id_vars="Smoking_Status", var_name="Measure", value_name="Rate")
+        smoke = age_adjusted_rates(df, "Smoking_Status")
+        rates = smoke.melt(id_vars="Smoking_Status", var_name="Measure", value_name="Rate")
         rates["Measure"] = rates["Measure"].map({"Crude_rate": "Unadjusted",
                                                  "Age_adjusted_rate": "Age-adjusted"})
         fig = px.bar(rates, x="Smoking_Status", y="Rate", color="Measure", barmode="group",
@@ -370,13 +483,18 @@ show whether these patients go on to develop hypertension.
                                                       "Age-adjusted": HTN_COLOURS["Yes"]},
                      labels={"Smoking_Status": "Smoking status", "Rate": "Patients with hypertension (%)",
                              "Measure": ""},
-                     title="Age changes the smoking picture")
+                     title="Smoking status: unadjusted vs age-adjusted rates")
         fig.update_traces(texttemplate="%{text:.1f}%", textposition="outside")
         fig.update_layout(yaxis_range=[0, 100])
         st.plotly_chart(fig, width="stretch")
-        st.markdown("""
-- Unadjusted, **former** smokers look worst, but they are about **10 years older**.
-- After adjusting for age, the expected order appears: **never < former < current**.
+        smoke = smoke.set_index("Smoking_Status")
+        ages = df.groupby("Smoking_Status", observed=True)["Age"].mean()
+        crude_top = smoke["Crude_rate"].idxmax()
+        adj_order = " < ".join(smoke["Age_adjusted_rate"].sort_values().index.astype(str))
+        st.markdown(f"""
+- Unadjusted, **{crude_top}** smokers have the highest rate ({smoke.loc[crude_top, 'Crude_rate']:.1f}%),
+  but former smokers are older on average ({ages['Former']:.0f} years vs {ages['Never']:.0f} for never-smokers).
+- After adjusting for age, the order becomes: **{adj_order}**.
 
 **For practice:** simple comparisons can mislead; age should always be considered.
 """)
